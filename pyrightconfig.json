@@ -1,0 +1,5 @@
+{
+  "include": ["app", "migrations"],
+  "exclude": ["tests", "**/.venv"],
+  "typeCheckingMode": "standard"
+}

@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    container_name: copilot-postgres
+    environment:
+      POSTGRES_USER: copilot
+      POSTGRES_PASSWORD: copilot
+      POSTGRES_DB: copilot
+    ports:
+      # 本机 5432 被系统 PG 占用，15432 被另一套 Langfuse 栈的 work-postgres-1 占用
+      - "15433:5432"
+    volumes:
+      # PG 18+ 镜像要求挂载到 /var/lib/postgresql（数据放其子目录），不要挂 .../data
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U copilot -d copilot"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
