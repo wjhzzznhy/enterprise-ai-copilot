@@ -10,9 +10,7 @@ from app.repositories.user import UserRepository
 
 async def test_user_repository_create_and_query(db_session: AsyncSession):
     repo = UserRepository(db_session)
-    user = await repo.create(
-        username="alice", display_name="Alice", role=UserRole.IT_SUPPORT
-    )
+    user = await repo.create(username="alice", display_name="Alice", role=UserRole.IT_SUPPORT)
     await db_session.commit()
 
     assert (await repo.get(user.id)) is not None

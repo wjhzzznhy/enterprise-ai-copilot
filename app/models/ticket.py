@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import ForeignKey, String, Text, UniqueConstraint, Uuid
+from sqlalchemy import ForeignKey, Index, String, Text, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -20,6 +20,7 @@ class Ticket(TimestampMixin, Base):
     __table_args__ = (
         UniqueConstraint("ticket_no", name="uq_tickets_ticket_no"),
         UniqueConstraint("tool_execution_id", name="uq_tickets_tool_execution_id"),
+        Index("ix_tickets_conversation_created", "conversation_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)

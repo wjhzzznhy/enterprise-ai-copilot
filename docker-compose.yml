@@ -1,3 +1,12 @@
+x-app-environment: &app-environment
+  APP_ENV: local
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: 5432
+  POSTGRES_USER: copilot
+  POSTGRES_PASSWORD: copilot
+  POSTGRES_DB: copilot
+  LOG_LEVEL: INFO
+
 services:
   postgres:
     image: pgvector/pgvector:pg18
@@ -17,6 +26,37 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  migrate:
+    build: .
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["/app/.venv/bin/alembic", "upgrade", "head"]
+    restart: "no"
+
+  app:
+    build: .
+    container_name: copilot-app
+    environment: *app-environment
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test:
+        - "CMD"
+        - "/app/.venv/bin/python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
 
 volumes:
   pgdata:

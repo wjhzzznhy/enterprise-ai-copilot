@@ -19,7 +19,12 @@ from typing import Any
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ConflictError, ExternalServiceError, NotFoundError
+from app.core.exceptions import (
+    ConflictError,
+    ExternalServiceError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from app.models import Ticket, ToolExecutionLog
 from app.models.enums import TicketStatus, ToolExecutionStatus
 from app.repositories.conversation import ConversationRepository
@@ -29,13 +34,14 @@ from app.repositories.user import UserRepository
 from app.schemas.ticket import TicketCreate
 
 TOOL_NAME = "create_incident_ticket"
+IDEMPOTENCY_CONSTRAINT = "uq_tool_execution_logs_idempotency_key"
 
 
 def build_idempotency_key(payload: TicketCreate) -> str:
     """由业务参数生成稳定幂等键：同一请求重复提交必须得到同一个键。
 
-    只纳入决定"这次业务操作是什么"的字段；
-    priority 变化视为不同操作，客户端传入的 key 只用于测试与演示。
+    只纳入决定"这次业务操作是什么"的字段，包含发起人，避免跨用户碰撞。
+    客户端不能传 key（见 schemas/ticket.py），因此无法构造他人的键去重放。
     """
     canonical = json.dumps(
         {
@@ -60,6 +66,19 @@ def build_ticket_no(idempotency_key: str) -> str:
     return f"INC-{datetime.now(UTC).strftime('%Y%m%d')}-{digest}"
 
 
+def is_idempotency_conflict(exc: IntegrityError) -> bool:
+    """只把幂等键唯一约束冲突当作并发重放；其他约束错误必须原样暴露。
+
+    asyncpg 抛出的 UniqueViolationError 带 constraint_name；
+    SQLite 的 IntegrityError 只有消息文本，退化为按列名判断。
+    """
+    orig = exc.orig
+    constraint = getattr(orig, "constraint_name", None)
+    if constraint is not None:
+        return str(constraint) == IDEMPOTENCY_CONSTRAINT
+    return IDEMPOTENCY_CONSTRAINT in str(orig) or "idempotency_key" in str(orig)
+
+
 class TicketService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
@@ -68,62 +87,78 @@ class TicketService:
         self._conversations = ConversationRepository(session)
         self._users = UserRepository(session)
 
-    async def create_ticket(self, payload: TicketCreate) -> Ticket:
-        key = payload.idempotency_key or build_idempotency_key(payload)
+    async def create_ticket(
+        self, payload: TicketCreate, *, idempotency_key: str | None = None
+    ) -> Ticket:
+        """创建工单。事务由请求级 Unit of Work 统一提交，本方法只 flush。
+
+        idempotency_key 仅供测试覆盖用，公开 API 不接受该参数。
+        """
+        key = idempotency_key or build_idempotency_key(payload)
 
         # 1) 快速路径：已存在的操作直接回放结果，不再产生任何副作用
         existing = await self._logs.get_by_idempotency_key(key)
         if existing is not None:
-            return await self._resolve_existing(existing)
+            return await self._resolve_existing(existing, payload)
 
         await self._validate_references(payload)
         started = time.perf_counter()
 
         try:
-            log = await self._logs.create(
-                idempotency_key=key,
-                conversation_id=payload.conversation_id,
-                initiated_by=payload.created_by,
-                tool_name=TOOL_NAME,
-                tool_input=payload.model_dump(mode="json", exclude={"idempotency_key"}),
-                status=ToolExecutionStatus.RUNNING.value,
-            )
-            ticket = await self._tickets.create(
-                ticket_no=build_ticket_no(key),
-                conversation_id=payload.conversation_id,
-                created_by=payload.created_by,
-                tool_execution_id=log.id,
-                title=payload.title,
-                description=payload.description,
-                service_name=payload.service_name,
-                priority=payload.priority.value,
-                status=TicketStatus.CREATING.value,
-            )
-            log.status = ToolExecutionStatus.SUCCEEDED.value
-            log.attempts = 1
-            log.latency_ms = max(1, int((time.perf_counter() - started) * 1000))
-            log.tool_output = {"ticket_id": str(ticket.id), "ticket_no": ticket.ticket_no}
-            ticket.status = TicketStatus.CREATED.value
-            await self._session.commit()
-            return ticket
+            # 2) SAVEPOINT：唯一约束冲突只回滚这一段插入，
+            #    不会连带丢弃同一请求里其他未提交的业务写入。
+            async with self._session.begin_nested():
+                log = await self._logs.create(
+                    idempotency_key=key,
+                    conversation_id=payload.conversation_id,
+                    initiated_by=payload.created_by,
+                    tool_name=TOOL_NAME,
+                    tool_input=payload.model_dump(mode="json"),
+                    status=ToolExecutionStatus.RUNNING.value,
+                )
+                ticket = await self._tickets.create(
+                    ticket_no=build_ticket_no(key),
+                    conversation_id=payload.conversation_id,
+                    created_by=payload.created_by,
+                    tool_execution_id=log.id,
+                    title=payload.title,
+                    description=payload.description,
+                    service_name=payload.service_name,
+                    priority=payload.priority.value,
+                    status=TicketStatus.CREATING.value,
+                )
         except IntegrityError as exc:
-            # 2) 并发兜底：两个事务同时通过"先查再插"，唯一约束会拦下后到者。
+            # 3) 并发兜底：两个事务同时通过"先查再插"，唯一约束会拦下后到者。
             #    回滚后重新对账，绝不盲目重试创建。
-            await self._session.rollback()
+            if not is_idempotency_conflict(exc):
+                raise ExternalServiceError(
+                    f"数据库约束冲突（非幂等冲突）：{type(exc.orig).__name__}"
+                ) from exc
             winner = await self._logs.get_by_idempotency_key(key)
             if winner is None:
                 raise ExternalServiceError("幂等键冲突但找不到既有执行记录，需人工对账") from exc
-            return await self._resolve_existing(winner)
+            return await self._resolve_existing(winner, payload)
 
-    async def _resolve_existing(self, log: ToolExecutionLog) -> Ticket:
+        log.status = ToolExecutionStatus.SUCCEEDED.value
+        log.attempts = 1
+        log.latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        log.tool_output = {"ticket_id": str(ticket.id), "ticket_no": ticket.ticket_no}
+        ticket.status = TicketStatus.CREATED.value
+        await self._session.flush()
+        return ticket
+
+    async def _resolve_existing(self, log: ToolExecutionLog, payload: TicketCreate) -> Ticket:
+        # 归属校验：即使幂等键泄露，也不能用它读取/劫持他人的执行结果。
+        # 阶段 6 接入认证后，这里的 created_by 应改为可信认证主体。
+        if log.initiated_by != payload.created_by or log.conversation_id != payload.conversation_id:
+            raise PermissionDeniedError("该幂等键不属于当前用户或会话")
+
         status = ToolExecutionStatus(log.status)
         if status is ToolExecutionStatus.SUCCEEDED:
             ticket = await self._tickets.get_by_tool_execution_id(log.id)
             if ticket is None:
                 # 明确报错而不是重新创建：远端可能已成功，重建会造成重复副作用
-                raise ExternalServiceError(
-                    f"执行记录 {log.id} 已成功但未关联工单，需人工对账"
-                )
+                raise ExternalServiceError(f"执行记录 {log.id} 已成功但未关联工单，需人工对账")
             return ticket
         if status in (ToolExecutionStatus.PENDING, ToolExecutionStatus.RUNNING):
             raise ConflictError(f"同一操作 {log.idempotency_key} 正在执行中，请稍后查询结果")
@@ -132,8 +167,11 @@ class TicketService:
     async def _validate_references(self, payload: TicketCreate) -> None:
         if await self._users.get(payload.created_by) is None:
             raise NotFoundError(f"用户 {payload.created_by} 不存在")
-        if await self._conversations.get(payload.conversation_id) is None:
+        conversation = await self._conversations.get(payload.conversation_id)
+        if conversation is None:
             raise NotFoundError(f"会话 {payload.conversation_id} 不存在")
+        if conversation.user_id != payload.created_by:
+            raise PermissionDeniedError("会话不属于当前用户")
 
     async def get_ticket(self, ticket_id: uuid.UUID) -> Ticket:
         ticket = await self._tickets.get(ticket_id)
@@ -144,13 +182,11 @@ class TicketService:
     async def list_tickets(self, conversation_id: uuid.UUID) -> Sequence[Ticket]:
         return await self._tickets.list_by_conversation(conversation_id)
 
-    async def list_execution_logs(
-        self, conversation_id: uuid.UUID
-    ) -> Sequence[ToolExecutionLog]:
+    async def list_execution_logs(self, conversation_id: uuid.UUID) -> Sequence[ToolExecutionLog]:
         return await self._logs.list_by_conversation(conversation_id)
 
     async def count_tickets(self, conversation_id: uuid.UUID) -> int:
-        return len(await self._tickets.list_by_conversation(conversation_id))
+        return await self._tickets.count_by_conversation(conversation_id)
 
     def describe_log(self, log: ToolExecutionLog) -> dict[str, Any]:
         """为阶段 7 的历史查询准备结构化摘要，避免把 ORM 对象泄漏给 API 层。"""

@@ -3,7 +3,12 @@ import uuid
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import ConflictError, ExternalServiceError, NotFoundError
+from app.core.exceptions import (
+    ConflictError,
+    ExternalServiceError,
+    NotFoundError,
+    PermissionDeniedError,
+)
 from app.models.enums import TicketPriority, TicketStatus, ToolExecutionStatus
 from app.repositories.conversation import ConversationRepository
 from app.repositories.tool_execution_log import ToolExecutionLogRepository
@@ -27,7 +32,6 @@ def make_payload(
     description: str = "连接池打满",
     service_name: str = "redis",
     priority: TicketPriority = TicketPriority.MEDIUM,
-    idempotency_key: str | None = None,
 ) -> TicketCreate:
     return TicketCreate(
         conversation_id=conversation_id,
@@ -36,7 +40,6 @@ def make_payload(
         description=description,
         service_name=service_name,
         priority=priority,
-        idempotency_key=idempotency_key,
     )
 
 
@@ -80,18 +83,21 @@ async def test_repeated_request_replays_existing_ticket(db_session: AsyncSession
 
 
 async def test_explicit_idempotency_key_replays_existing_ticket(db_session: AsyncSession):
+    """Service 关键字参数仅供测试覆盖；公开 API 的 TicketCreate 不接受 idempotency_key。"""
     user_id, conv_id = await seed(db_session)
     service = TicketService(db_session)
 
     first = await service.create_ticket(
-        make_payload(user_id, conv_id, idempotency_key="ticket:client-key")
+        make_payload(user_id, conv_id), idempotency_key="ticket:internal-key"
     )
     second = await service.create_ticket(
-        make_payload(user_id, conv_id, idempotency_key="ticket:client-key", title="被忽略的改动")
+        make_payload(user_id, conv_id, title="被忽略的改动"),
+        idempotency_key="ticket:internal-key",
     )
 
     assert second.id == first.id
     assert await service.count_tickets(conv_id) == 1
+    assert "idempotency_key" not in TicketCreate.model_fields
 
 
 async def test_different_payload_creates_new_ticket(db_session: AsyncSession):
@@ -172,3 +178,53 @@ async def test_unknown_user_is_rejected(db_session: AsyncSession):
     _, conv_id = await seed(db_session)
     with pytest.raises(NotFoundError):
         await TicketService(db_session).create_ticket(make_payload(uuid.uuid4(), conv_id))
+
+
+async def test_cannot_create_ticket_in_another_users_conversation(db_session: AsyncSession):
+    user_id, _ = await seed(db_session)
+    other = await UserRepository(db_session).create(username="bob", display_name="Bob")
+    other_conv = await ConversationRepository(db_session).create(user_id=other.id)
+    await db_session.commit()
+
+    with pytest.raises(PermissionDeniedError):
+        await TicketService(db_session).create_ticket(make_payload(user_id, other_conv.id))
+
+
+async def test_idempotency_key_cannot_be_replayed_by_another_user(db_session: AsyncSession):
+    """即使幂等键泄露，也不能用他人的键读取/劫持既有工单。"""
+    user_id, conv_id = await seed(db_session)
+    service = TicketService(db_session)
+    await service.create_ticket(make_payload(user_id, conv_id), idempotency_key="ticket:leaked")
+    other = await UserRepository(db_session).create(username="bob", display_name="Bob")
+    other_conv = await ConversationRepository(db_session).create(user_id=other.id)
+    await db_session.commit()
+
+    with pytest.raises(PermissionDeniedError):
+        await service.create_ticket(
+            make_payload(other.id, other_conv.id), idempotency_key="ticket:leaked"
+        )
+
+
+async def test_count_tickets_is_not_truncated_by_list_limit(db_session: AsyncSession):
+    """列表查询 limit=50，计数必须走 SQL 聚合，不能静默截断。"""
+    user_id, conv_id = await seed(db_session)
+    service = TicketService(db_session)
+    for i in range(51):
+        await service.create_ticket(make_payload(user_id, conv_id, title=f"故障 #{i}"))
+
+    assert await service.count_tickets(conv_id) == 51
+    assert len(await service.list_tickets(conv_id)) == 50
+
+
+def test_only_idempotency_constraint_is_treated_as_replay():
+    """其他唯一约束冲突不能被误判为幂等并发并悄悄对账。"""
+    from sqlalchemy.exc import IntegrityError
+
+    from app.services.ticket import is_idempotency_conflict
+
+    expected = IntegrityError(
+        "stmt", {}, Exception("UNIQUE constraint failed: tool_execution_logs.idempotency_key")
+    )
+    other = IntegrityError("stmt", {}, Exception("UNIQUE constraint failed: tickets.ticket_no"))
+    assert is_idempotency_conflict(expected)
+    assert not is_idempotency_conflict(other)

@@ -6,9 +6,9 @@ __pycache__/
 dist/
 build/
 
-# 环境与密钥
-.env
-.env.local
+# 环境与密钥：忽略所有 .env*，只放行示例文件
+.env*
+!.env.example
 
 # 工具缓存
 .pytest_cache/

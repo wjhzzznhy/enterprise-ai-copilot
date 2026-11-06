@@ -1,7 +1,7 @@
 import uuid
 from collections.abc import Sequence
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Ticket
@@ -62,3 +62,12 @@ class TicketRepository:
             .limit(limit)
         )
         return result.scalars().all()
+
+    async def count_by_conversation(self, conversation_id: uuid.UUID) -> int:
+        """用 SQL 聚合计数，不受列表查询 limit 影响。"""
+        result = await self._session.execute(
+            select(func.count())
+            .select_from(Ticket)
+            .where(Ticket.conversation_id == conversation_id)
+        )
+        return int(result.scalar_one())

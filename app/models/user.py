@@ -17,6 +17,4 @@ class User(TimestampMixin, Base):
     display_name: Mapped[str] = mapped_column(String(128), nullable=False)
     # 用 String + Python 侧枚举校验，而不是 PostgreSQL 原生 ENUM：
     # 原生 ENUM 增减取值需要额外迁移，早期迭代成本高
-    role: Mapped[str] = mapped_column(
-        String(32), nullable=False, default=UserRole.EMPLOYEE.value
-    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default=UserRole.EMPLOYEE.value)

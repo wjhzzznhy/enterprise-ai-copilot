@@ -28,6 +28,18 @@ def test_health_returns_ok():
     assert resp.json() == {"status": "ok"}
 
 
+def test_request_id_is_propagated_from_trusted_header():
+    resp = client.get("/health", headers={"X-Request-ID": "gateway-req-001"})
+    assert resp.headers["X-Request-ID"] == "gateway-req-001"
+
+
+def test_invalid_request_id_is_replaced():
+    """不受信任的长 ID 不能进入响应头与日志，避免注入与日志伪造。"""
+    resp = client.get("/health", headers={"X-Request-ID": "x" * 200})
+    assert resp.headers["X-Request-ID"].startswith("req_")
+    assert len(resp.headers["X-Request-ID"]) <= 20
+
+
 @pytest.fixture(name="fake_ping")
 def fake_ping_fixture(monkeypatch) -> Callable[[bool], None]:
     """替换 ping_database，使 readiness 测试不依赖真实数据库。"""
@@ -90,7 +102,8 @@ def test_app_error_handler_shape():
     resp = make_error_client().get("/boom")
     assert resp.status_code == 404
     body = resp.json()
-    # 错误响应必须是固定的双层结构，前端依赖 code 做分支
-    assert set(body.keys()) == {"error"}
+    # 错误响应必须是固定结构，前端依赖 code 做分支、依赖 request_id 关联日志
+    assert set(body.keys()) == {"error", "request_id"}
     assert body["error"]["code"] == "not_found"
     assert body["error"]["message"] == NotFoundError.message
+    assert resp.headers["X-Request-ID"] == body["request_id"]

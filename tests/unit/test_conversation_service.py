@@ -22,9 +22,7 @@ async def test_conversation_service_create_get_and_list(db_session: AsyncSession
 
 async def test_conversation_service_rejects_unknown_user(db_session: AsyncSession):
     with pytest.raises(NotFoundError):
-        await ConversationService(db_session).create(
-            ConversationCreate(user_id=uuid.uuid4())
-        )
+        await ConversationService(db_session).create(ConversationCreate(user_id=uuid.uuid4()))
 
 
 async def test_conversation_service_rejects_unknown_id(db_session: AsyncSession):

@@ -28,7 +28,8 @@ class ConversationService:
         conversation = await self._conversations.create(
             user_id=payload.user_id, title=payload.title
         )
-        await self._session.commit()
+        # 事务由请求级 Unit of Work 统一提交；Service 只 flush
+        await self._session.flush()
         return conversation
 
     async def get(self, conversation_id: uuid.UUID) -> Conversation:

@@ -20,7 +20,8 @@ if config.config_file_name is not None:
 
 # add your model's MetaData object here
 # for 'autogenerate' support
-config.set_main_option("sqlalchemy.url", get_settings().database_url)
+# configparser 会把 % 当插值符，使用专门转义过的 URL
+config.set_main_option("sqlalchemy.url", get_settings().database_url_for_alembic)
 target_metadata = Base.metadata
 
 # other values from the config, defined by the needs of env.py,

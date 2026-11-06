@@ -1,3 +1,4 @@
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -8,18 +9,21 @@ from app.core import logging as app_logging
 from app.core.config import get_settings
 from app.core.database import dispose_engine
 from app.core.exceptions import AppError
+from app.core.middleware import RequestContextMiddleware
+from app.core.request_context import get_request_id
 
-app_logging.setup_logging()
 settings = get_settings()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 日志在 lifespan 初始化，不在模块导入期，避免影响测试进程
+    app_logging.setup_logging()
     log = app_logging.get_logger(__name__)
-    log.info("%s 启动，版本 %s", settings.app_name, settings.app_version)
+    log.info("%s 启动，版本 %s，环境 %s", settings.app_name, settings.app_version, settings.app_env)
     yield
     await dispose_engine()
-    app_logging.get_logger(__name__).info("应用已关闭")
+    log.info("应用已关闭")
 
 
 app = FastAPI(
@@ -28,23 +32,34 @@ app = FastAPI(
     description="面向企业内部员工的 IT 支持与知识服务平台",
     lifespan=lifespan,
 )
+app.add_middleware(RequestContextMiddleware)
 
 
 # 注册到全局：所有未被局部捕获的 AppError 都走这一条出口，保证响应结构一致
 # 用装饰器注册而非 add_exception_handler：后者对异常子类的类型标注过严，mypy 不通过
 @app.exception_handler(AppError)
 async def app_error_handler(_: Request, exc: AppError) -> JSONResponse:
-    """统一业务异常响应结构：{"error": {"code", "message"}}。
+    """统一业务异常响应：{"error": {...}, "request_id": "..."}。
 
-    面试考点：为什么不直接抛 HTTPException？
-    - AppError 携带业务错误码（code），前端可据此做分支逻辑，
-      而 HTTP 状态码粒度太粗（比如 404 无法区分"工单不存在"和"文档不存在"）。
-    - 处理器提取为模块级普通函数而非闭包注册，
-      是为了让它在测试中可以被独立构造的小应用复用与触发。
+    - 带 request_id 让前端报错能直接关联到服务端日志；
+    - 5xx 记录完整异常链，避免"静默 500"无从排查。
     """
+    level = logging.ERROR if exc.status_code >= 500 else logging.WARNING
+    app_logging.get_logger(__name__).log(
+        level,
+        "business error code=%s status=%s",
+        exc.code,
+        exc.status_code,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    request_id = get_request_id()
     return JSONResponse(
         status_code=exc.status_code,
-        content={"error": {"code": exc.code, "message": exc.message}},
+        content={
+            "error": {"code": exc.code, "message": exc.message},
+            "request_id": request_id,
+        },
+        headers={"X-Request-ID": request_id},
     )
 
 

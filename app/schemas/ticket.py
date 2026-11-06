@@ -13,8 +13,8 @@ class TicketCreate(BaseModel):
     description: str = ""
     service_name: str = Field(min_length=1, max_length=128)
     priority: TicketPriority = TicketPriority.MEDIUM
-    # 不传时由 Service 依据业务参数生成稳定键；客户端传值仅用于测试与演示
-    idempotency_key: str | None = Field(default=None, max_length=128)
+    # 幂等键不接受客户端传入：客户端可控的 key 会造成越权重放。
+    # 服务端由认证主体 + 业务参数派生；测试需要覆盖时走 Service 的显式关键字参数。
 
 
 class TicketRead(BaseModel):
