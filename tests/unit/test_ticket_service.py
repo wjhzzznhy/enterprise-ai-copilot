@@ -14,7 +14,7 @@ from app.repositories.conversation import ConversationRepository
 from app.repositories.tool_execution_log import ToolExecutionLogRepository
 from app.repositories.user import UserRepository
 from app.schemas.ticket import TicketCreate
-from app.services.ticket import TOOL_NAME, TicketService, build_idempotency_key
+from app.services.ticket import TOOL_NAME, TicketService, build_idempotency_key, build_ticket_no
 
 
 async def seed(db_session: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
@@ -48,6 +48,53 @@ def test_build_idempotency_key_is_stable_and_sensitive():
     a = make_payload(*ids)
     assert build_idempotency_key(a) == build_idempotency_key(make_payload(*ids))
     assert build_idempotency_key(a) != build_idempotency_key(make_payload(*ids, title="另一故障"))
+
+
+def test_build_ticket_no_is_a_pure_function_of_idempotency_key():
+    """回归：业务单号只能是幂等键的纯函数，不能依赖调用时刻或随机数。
+
+    旧实现把 datetime.now(UTC) 的日期拼进单号，却被「重放走 _resolve_existing
+    快速路径直接返回既有工单」完全掩盖；直到跨天对账重建、日志归档后补录时，
+    才会暴露同一业务操作对应两个编号。
+    """
+    key = build_idempotency_key(make_payload(uuid.uuid4(), uuid.uuid4()))
+
+    first = build_ticket_no(key)
+
+    assert first == build_ticket_no(key)
+    assert first.startswith("INC-")
+    assert len(first) <= 32  # 与 tickets.ticket_no 的 String(32) 对齐
+    assert build_ticket_no("ticket:another-operation") != first
+
+
+def test_build_ticket_no_is_independent_of_clock(monkeypatch):
+    """把模块级 datetime 换成两个不同日期，单号仍必须一致。
+
+    纯函数实现里模块根本没有 datetime 这个名字（raising=False 允许注入），
+    两次结果必然相同；一旦有人重新读取「当前时间」，这条测试就会分叉报警。
+    局限：只能拦住模块级 datetime，拦不住函数内 from-import 或 time.time()，
+    所以前一条测试的「同键恒定」断言同样不可省。
+    """
+    from datetime import datetime as RealDatetime
+
+    key = "ticket:fixed-key"
+
+    class DayOne:
+        @staticmethod
+        def now(tz):
+            return RealDatetime(2026, 11, 12, tzinfo=tz)
+
+    class DayTwo:
+        @staticmethod
+        def now(tz):
+            return RealDatetime(2027, 1, 1, tzinfo=tz)
+
+    monkeypatch.setattr("app.services.ticket.datetime", DayOne, raising=False)
+    day_one = build_ticket_no(key)
+    monkeypatch.setattr("app.services.ticket.datetime", DayTwo, raising=False)
+    day_two = build_ticket_no(key)
+
+    assert day_one == day_two
 
 
 async def test_create_ticket_writes_ticket_and_execution_log(db_session: AsyncSession):

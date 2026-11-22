@@ -8,6 +8,7 @@ from app.models.base import Base
 from app.models.conversation import Conversation
 from app.models.document import Document
 from app.models.enums import (
+    ApprovalStatus,
     DocumentStatus,
     TicketPriority,
     TicketStatus,
@@ -19,6 +20,7 @@ from app.models.tool_execution_log import ToolExecutionLog
 from app.models.user import User
 
 __all__ = [
+    "ApprovalStatus",
     "Base",
     "Conversation",
     "Document",

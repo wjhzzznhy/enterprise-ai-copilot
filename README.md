@@ -96,13 +96,65 @@ uv run pytest -m integration -q
 
 CI（`.github/workflows/ci.yml`）在每次 push / PR 执行：lint、格式、类型、单测，以及用 pgvector 服务容器从空库跑 `alembic upgrade head` + `alembic check`。
 
-## 限制
+## V1 范围与已知边界
 
-- 当前处于第一周（阶段 1–2），还没有 API 业务路由、Agent、RAG、MCP、审批与 Trace 导出。
-- 工单创建目前由 Service 直接写库，未经过 MCP 与人工审批；执行记录表已按阶段 6 的需要预留。
-- **认证尚未实现**：`created_by` 仍由调用方提供，Service 已做会话归属与幂等键归属校验，但真正的可信主体要在阶段 6 认证接入后由依赖注入（不能由模型或请求体自报）。Day 5 的 API 层会以本地演示身份依赖注入该字段。
-- `status` / `priority` / `role` 用 `String` + Python 侧枚举校验而非数据库 CHECK 约束，换取早期迭代免迁移；阶段 6 稳定后可考虑收紧。
-- 崩溃恢复、工具超时/重试、故障注入尚未实现（阶段 6/9）。
+V1 的目标是跑通一条**有业务约束的工单创建链路**，并证明它在重复提交、并发请求、审批暂停与恢复下不产生重复副作用。范围按「可靠性闭环优先」收敛：先做权限、审批、幂等、审计，RAG 深度调优、多租户、复杂权限模型不在 V1 内。
+
+### 当前边界（截至 W2，2026-11-13）
+
+| 边界 | 现状 | 设计取舍 | 收紧时机 |
+|---|---|---|---|
+| 认证主体 | 本地演示身份由 API 层依赖注入；Service 已做会话归属与幂等键归属校验 | **可信主体永远由服务端上下文给出，不接受模型或请求体自报**；生产需接真实认证后才暴露写操作 | W4 权限校验 |
+| 工单创建路径 | 由 Service 直接写库，未经过 MCP 与人工审批 | 先验证业务规则与幂等正确性，再替换执行通道；`approval_requests` 与 `tool_execution_logs` 已按契约预留，接入时不改业务表结构 | W4 审批、W5 MCP |
+| 状态字段 | `status` / `priority` / `role` 用 `String` + Python 侧枚举校验 | 换取早期迭代免迁移；代价是约束不在数据库层 | W5 后稳定再考虑 CHECK |
+| Agent / RAG / MCP / SSE / Trace | 按 W3–W9 顺序接入 | 各模块通过公开契约连接，不反向依赖既有业务表；LangGraph Checkpoint、业务事实、观测数据三者分治 | 见实施指引第 3 章排期 |
+
+`thread_id` 由 `conversation_id` 经 UUIDv5 稳定派生，与 `conversation_id`、`request_id` 三者不混用；`ticket_no` 是 `idempotency_key` 的纯函数。这些是刻意定稿的决策，不是待办事项。
+
+### 明确不做（V1）
+
+- Supervisor 多 Agent / 自由规划：业务路由由确定规则固定，LLM 只负责需要语言理解与生成的部分。
+- 长期向量记忆、自动 Prompt 修改、通用可靠性框架、自建观测/评测平台、复杂多租户。
+- OCR、复杂 Excel、网页采集。
+- **不为演示编造指标**：所有数字来自可复现的测试命令；未测出的指标标注「待实测」，不写估算值。
+
+### 实测指标
+
+| 指标 | 口径 / 复现命令 | 结果 |
+|---|---|---|
+| 并发重复提交无重复工单 | `uv run pytest -m integration -q`，两个独立连接并发提交同一工单 | 通过（唯一约束兜底，非仅应用层判断） |
+| 迁移一致性 | `uv run alembic upgrade head` 从空库 + `uv run alembic check` | 通过 |
+| 代码门禁 | Ruff / 格式 / mypy / pytest | CI 全绿 |
+| 检索召回率 / 引用准确率 | W7 固定问答测试集 | `[待实测]` |
+| 端到端 P95 延迟 / 测试覆盖率 | W9 | `[待实测]` |
+
+### 复核方式
+
+全新环境执行 `docker compose up -d --build`，访问 `/health`、`/health/ready` 与 `/docs`，再按「测试方式」一节跑单测与集成测试；任何指标都可用上述命令复现。
+
+## 数据模型演进契约（2026-11-12 决策记录）
+
+当前 5 张核心表锁定，**本阶段不新建表、不加列、不产生新迁移**。以下决策已定稿并按阶段落地，避免口头约定在阶段 6 变成数据回填：
+
+| 决策 | 结论 | 落地阶段 |
+|---|---|---|
+| D1 `thread_id` 映射 | 业务会话与工作流线程 1:1；`thread_id` 由 `conversation_id` 经 UUIDv5 稳定派生（`derive_thread_id`），不是运行时随机值，也不复用 `conversation_id` | 阶段 3 落为 `conversations.thread_id` 唯一列 |
+| D2 审批归属 | 审批是执行前的事实，与工单状态分离：独立 `ApprovalStatus` 枚举 + `approval_requests` 表；`TicketStatus` 只保留执行后结果态；**拒绝与超时同样要落一条审批审计记录** | 阶段 6 |
+| D3 业务单号 | `ticket_no` 是 `idempotency_key` 的纯函数，不含日期与随机数；日期由 `created_at` 承载 | 已修复 |
+
+D1 代价：一个会话只能有一条工作流线程。将来要支持并行线程或"重开工作流"，改为 `conversation_threads` 映射表并做迁移。D2 同时明确：过程/重试/对账以 `tool_execution_logs.status` 为准，`tickets.status` 只是业务投影。
+
+按阶段的表/列演进（Checkpoint 由 LangGraph Checkpointer 独立管理、Trace 由 Langfuse 与 `trace-v1` 契约管理，**都不混入业务表**）：
+
+| 阶段 | 变更 |
+|---|---|
+| 3（一次 `0005` 迁移） | `conversations.thread_id` 唯一列；`tool_execution_logs` 补 `request_id` / `trace_id` / `started_at` / `finished_at` / `retryable` / `error_message`；`tickets` 补 `external_system` / `external_ticket_id` |
+| 4 | `parent_chunks` / `child_chunks`（向量与引用定位）、`documents` 补可见范围与索引状态 |
+| 6 | `approval_requests`；扩 `ToolExecutionStatus` 状态机（超时 / 待对账 / 待审批 / 拒绝） |
+| 7 | `messages`（SSE `event_id` 断线恢复） |
+| 8 | Trace 导出按 `trace_id` 关联执行记录 |
+
+幂等边界：`idempotency_key` 由「会话 + 可信主体 + 业务参数」派生，跨会话视为不同操作；接入第二个有副作用工具时，必须把 `tool_name` 纳入派生输入。
 
 ## 架构
 

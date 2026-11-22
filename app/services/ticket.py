@@ -13,7 +13,6 @@ import json
 import time
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.exc import IntegrityError
@@ -61,9 +60,22 @@ def build_idempotency_key(payload: TicketCreate) -> str:
 
 
 def build_ticket_no(idempotency_key: str) -> str:
-    """由幂等键派生确定性工单号，避免随机数导致重放时编号不一致。"""
-    digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:8].upper()
-    return f"INC-{datetime.now(UTC).strftime('%Y%m%d')}-{digest}"
+    """由幂等键确定性派生业务单号：ticket_no 只能是 idempotency_key 的纯函数。
+
+    为什么绝对不能掺入 datetime.now() / 随机数（这里是真实踩过的坑）：
+    幂等键是稳定的（同一业务操作永远得到同一个 key），单号若依赖"调用时刻"，
+    跨天重放、崩溃恢复后的对账重建、日志归档后补录，都会算出不同的单号。
+    同一业务事实出现两个编号时，uq_tickets_ticket_no 唯一约束非但帮不上忙，
+    反而会让重建直接失败。而且这个缺陷会被"重放命中 _resolve_existing 快速路径"
+    完全掩盖，只有在对账/补录路径才暴露。
+    日期属于展示元数据，created_at 已经记录，不需要塞进单号。
+
+    为什么取 12 位十六进制：去掉日期这个"分区"维度后，单号要在全局唯一，
+    48 bit 比原来的 32 bit 更能抵抗碰撞；但真正的兜底仍是数据库唯一约束，
+    不能把安全性建立在"哈希够长所以不会撞"这种概率假设上。
+    """
+    digest = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:12].upper()
+    return f"INC-{digest}"
 
 
 def is_idempotency_conflict(exc: IntegrityError) -> bool:
