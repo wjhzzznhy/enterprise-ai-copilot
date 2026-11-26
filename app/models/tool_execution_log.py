@@ -1,7 +1,19 @@
 import uuid
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ForeignKey, Index, Integer, String, UniqueConstraint, Uuid
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    false,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -44,3 +56,17 @@ class ToolExecutionLog(TimestampMixin, Base):
     error_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # 0005 起补齐"一次执行"的可观测维度：
+    # request_id / trace_id 把执行记录关联到一次 HTTP 请求与未来 Langfuse Trace；
+    # started_at / finished_at 记录真实执行窗口（created_at 只是记录创建时间）；
+    # retryable / error_message 支撑 W4 的错误分类与崩溃对账，不能塞进 tickets。
+    # retryable 用 server_default 以便给已有数据加非空列，模型与迁移必须一致。
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    trace_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retryable: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)

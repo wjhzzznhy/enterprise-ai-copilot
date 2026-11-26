@@ -19,9 +19,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
     用 BaseHTTPMiddleware 的 dispatch 写法：只面对 Request / Response，不碰 ASGI 协议细节。
     """
 
-    async def dispatch(
-        self, request: Request, call_next: RequestResponseEndpoint
-    ) -> Response:
+    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         incoming = request.headers.get("X-Request-ID")
         request_id = (
             incoming if incoming and _REQUEST_ID_PATTERN.fullmatch(incoming) else new_request_id()

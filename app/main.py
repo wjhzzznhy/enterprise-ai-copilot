@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.api.router import api_router
 from app.core import database as app_database
 from app.core import logging as app_logging
 from app.core.config import get_settings
@@ -33,6 +34,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(RequestContextMiddleware)
+# 业务路由统一挂在 /api/v1 下；/health 系列保持在根路径供探针使用
+app.include_router(api_router)
 
 
 # 注册到全局：所有未被局部捕获的 AppError 都走这一条出口，保证响应结构一致

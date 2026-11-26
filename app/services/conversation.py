@@ -49,8 +49,14 @@ class ConversationService:
         user = await self._users.get(payload.user_id)
         if user is None:
             raise NotFoundError(f"用户 {payload.user_id} 不存在")
+        # UUIDv5 映射要求 id 在创建前就确定：先生成 id，再派生 thread_id，
+        # 一次 flush 写入两者，避免出现"有会话但无线程映射"的中间态。
+        conversation_id = uuid.uuid4()
         conversation = await self._conversations.create(
-            user_id=payload.user_id, title=payload.title
+            user_id=payload.user_id,
+            title=payload.title,
+            conversation_id=conversation_id,
+            thread_id=derive_thread_id(conversation_id),
         )
         # 事务由请求级 Unit of Work 统一提交；Service 只 flush
         await self._session.flush()

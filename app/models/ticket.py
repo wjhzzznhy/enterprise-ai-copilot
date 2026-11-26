@@ -43,3 +43,8 @@ class Ticket(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(
         String(32), nullable=False, default=TicketStatus.CREATING.value
     )
+    # W5 起工单可能来自外部系统（MCP Server 背后的业务系统）：
+    # external_system + external_ticket_id 记录远端身份，ticket_no 仍是本地主键业务号。
+    # 本阶段先落列不写值，避免接入 MCP 时再改表结构。
+    external_system: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    external_ticket_id: Mapped[str | None] = mapped_column(String(128), nullable=True)

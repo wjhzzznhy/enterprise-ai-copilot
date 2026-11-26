@@ -15,4 +15,6 @@ class ConversationRead(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
     title: str
+    # 工作流线程映射，由 conversation_id 经 UUIDv5 派生；历史会话可能为 None
+    thread_id: str | None = None
     created_at: datetime

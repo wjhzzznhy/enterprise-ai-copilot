@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import ForeignKey, String, Uuid
+from sqlalchemy import ForeignKey, String, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base
@@ -26,9 +26,15 @@ class Conversation(TimestampMixin, Base):
     """
 
     __tablename__ = "conversations"
+    # 显式命名唯一约束：Alembic autogenerate / alembic check 依赖稳定名称比对，
+    # 用 mapped_column(unique=True) 会生成随机名，导致每次 check 都误报漂移。
+    __table_args__ = (UniqueConstraint("thread_id", name="uq_conversations_thread_id"),)
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
     )
     title: Mapped[str] = mapped_column(String(256), nullable=False, default="新会话")
+    # W2 之前的历史会话没有 thread_id，故 nullable=True；唯一约束保证一条业务会话
+    # 只对应一条工作流线程（决策 D1）。列里存的是派生值，不存 Checkpoint 内容。
+    thread_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
